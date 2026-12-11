@@ -1,6 +1,6 @@
 {
   "name": "@fabea87/pi-step5",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Pi provider for Step-5 with image input, xhigh reasoning, and quota monitoring",
   "type": "module",
   "keywords": ["pi-package", "step-5", "openai-compatible", "quota"],
@@ -8,6 +8,9 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/fabea87/pi-step5.git"
+  },
+  "scripts": {
+    "test": "node --test extensions/quota.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

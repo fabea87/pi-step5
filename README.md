@@ -13,6 +13,7 @@ A Pi extension that adds the Air Outer **Step-5** endpoint as a native provider.
 - Reasoning levels: `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`
 - **`xhigh` is the configured startup default**
 - `/step5-quota` queries quota, calls, tokens, and last update time
+- Automatic footer quota monitor while Step-5 is active, refreshed after each completed run and every 60 seconds
 
 The API key is never included in this package.
 
@@ -64,6 +65,18 @@ Equivalent global settings:
 }
 ```
 
+## Footer quota monitor
+
+When Step-5 is the active model, the extension publishes a compact footer status:
+
+```text
+💰used ¥61.93 · left ¥4,938.07
+```
+
+Values come from the account's CNY-denominated quota endpoint. The monitor refreshes after each completed agent run and every 60 seconds, and clears itself when switching away from Step-5. Pi's built-in footer shows the status on its extension-status line; the minimal one-line footer used in this account includes the same status segment.
+
+Run `/step5-quota` for the full breakdown, including total quota/deposit, calls, tokens, and the provider's update time.
+
 ## Commands
 
 - `/step5` — select Step-5 and set `xhigh` for this session
@@ -75,11 +88,12 @@ The quota command uses the same API key and the provider's `/desk/v2/open/cost` 
 
 - Pi's `openai-completions` transport handles streaming, images, tools, and structured tool calls.
 - `off` is not offered because the endpoint expects a reasoning effort. All six supported effort values were accepted by the service.
-- Pricing was not supplied, so Pi reports token usage with zero catalog cost. Quota is available through `/step5-quota`.
+- Pricing was not supplied, so Pi reports token usage with zero catalog cost. Quota is available in the footer and through `/step5-quota`.
 
 ## Development
 
 ```bash
+npm test
 pi -e ./extensions/step5.ts --list-models step-5
 ```
 

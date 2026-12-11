@@ -3,12 +3,20 @@ import {
   openAICompletionsApi,
   type ApiKeyCredential,
 } from "@earendil-works/pi-ai/compat";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  fetchStep5Quota,
+  formatQuotaDetails,
+  formatQuotaFooter,
+  QUOTA_POLL_MS,
+  QUOTA_STATUS_KEY,
+} from "./quota.ts";
+
+export { COST_URL, QUOTA_POLL_MS, QUOTA_STATUS_KEY } from "./quota.ts";
 
 export const PROVIDER_ID = "step5";
 export const MODEL_ID = "step-5";
 export const BASE_URL = "https://co.air-outer.com/v1";
-export const COST_URL = "https://co.air-outer.com/desk/v2/open/cost";
 export const API_KEY_ENV = "STEP5_API_KEY";
 export const DEFAULT_THINKING_LEVEL = "xhigh";
 
@@ -92,47 +100,56 @@ export function createStep5Provider() {
   });
 }
 
-interface CostResponse {
-  code?: number;
-  msg?: string;
-  data?: {
-    delay_notice?: string;
-    usage_summary?: {
-      total?: number;
-      used?: number;
-      unlimited?: boolean;
-      cost_currency?: string;
-      period_key?: string;
-      total_calls?: number;
-      success_calls?: number;
-      failed_calls?: number;
-      total_tokens?: number;
-      last_updated_at?: number;
-    };
-  };
-}
-
-function formatQuota(data: NonNullable<CostResponse["data"]>): string {
-  const u = data.usage_summary;
-  if (!u) return "Step-5 quota: the API returned no usage summary.";
-  const used = Number(u.used) || 0;
-  const total = Number(u.total) || 0;
-  const remaining = Math.max(total - used, 0);
-  const currency = u.cost_currency ?? "";
-  const quota = u.unlimited
-    ? `unlimited; used ${used} ${currency}`.trim()
-    : `${remaining} ${currency} remaining (${used} / ${total} ${currency})`.trim();
-  const updated = u.last_updated_at
-    ? new Date(u.last_updated_at * 1000).toLocaleString()
-    : "unknown";
-  return [
-    `Step-5 quota: ${quota}`,
-    `Period: ${u.period_key ?? "total"}; calls: ${u.total_calls ?? 0}; failed: ${u.failed_calls ?? 0}; tokens: ${u.total_tokens ?? 0}`,
-    `Updated: ${updated}${data.delay_notice ? `; ${data.delay_notice}` : ""}`,
-  ].join("\n");
-}
-
 export default function (pi: ExtensionAPI) {
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let pollController: AbortController | undefined;
+  let monitoredContext: ExtensionContext | undefined;
+  let refreshInFlight = false;
+
+  const isStep5 = (ctx: ExtensionContext) => ctx.model?.provider === PROVIDER_ID;
+
+  const stopMonitoring = () => {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = undefined;
+    pollController?.abort();
+    pollController = undefined;
+    monitoredContext?.ui.setStatus(QUOTA_STATUS_KEY, undefined);
+    monitoredContext = undefined;
+  };
+
+  const refreshQuota = async (ctx: ExtensionContext) => {
+    if (!ctx.hasUI || ctx.mode !== "tui" || !isStep5(ctx) || refreshInFlight) return;
+    refreshInFlight = true;
+    const controller = new AbortController();
+    pollController = controller;
+    try {
+      const resolved = await ctx.modelRegistry.getProviderAuth(PROVIDER_ID);
+      const apiKey = resolved?.auth.apiKey;
+      if (!apiKey) {
+        ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
+        return;
+      }
+      const data = await fetchStep5Quota(apiKey, controller.signal);
+      if (controller.signal.aborted || !isStep5(ctx)) return;
+      ctx.ui.setStatus(QUOTA_STATUS_KEY, formatQuotaFooter(data));
+    } catch {
+      if (controller.signal.aborted || !isStep5(ctx)) return;
+      ctx.ui.setStatus(QUOTA_STATUS_KEY, "⚠ Step-5 quota unavailable");
+    } finally {
+      if (pollController === controller) pollController = undefined;
+      refreshInFlight = false;
+    }
+  };
+
+  const startMonitoring = (ctx: ExtensionContext) => {
+    if (!ctx.hasUI || ctx.mode !== "tui" || !isStep5(ctx)) return;
+    monitoredContext = ctx;
+    if (pollTimer) return;
+    void refreshQuota(ctx);
+    pollTimer = setInterval(() => void refreshQuota(ctx), QUOTA_POLL_MS);
+    (pollTimer as { unref?: () => void }).unref?.();
+  };
+
   pi.registerProvider(createStep5Provider());
 
   pi.registerCommand("step5", {
@@ -148,6 +165,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       pi.setThinkingLevel(DEFAULT_THINKING_LEVEL);
+      startMonitoring(ctx);
       ctx.ui.notify("Switched to Step-5 with xhigh reasoning; image input enabled.", "success");
     },
   });
@@ -155,22 +173,18 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("step5-quota", {
     description: "Query Step-5 quota, calls, and token usage",
     handler: async (_args, ctx) => {
-      const resolved = await ctx.modelRegistry.getProviderAuth(PROVIDER_ID);
-      const apiKey = resolved?.auth.apiKey;
-      if (!apiKey) {
-        ctx.ui.notify(`No Step-5 API key. Run /login ${PROVIDER_ID} or set ${API_KEY_ENV}.`, "error");
-        return;
-      }
       try {
-        const response = await fetch(COST_URL, {
-          headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
-          signal: AbortSignal.timeout(20_000),
-        });
-        const json = (await response.json()) as CostResponse;
-        if (!response.ok || json.code !== 200 || !json.data) {
-          throw new Error(json.msg || `HTTP ${response.status}`);
+        const resolved = await ctx.modelRegistry.getProviderAuth(PROVIDER_ID);
+        const apiKey = resolved?.auth.apiKey;
+        if (!apiKey) {
+          ctx.ui.notify(`No Step-5 API key. Run /login ${PROVIDER_ID} or set ${API_KEY_ENV}.`, "error");
+          return;
         }
-        ctx.ui.notify(formatQuota(json.data), "info");
+        const data = await fetchStep5Quota(apiKey);
+        if (ctx.hasUI && isStep5(ctx)) {
+          ctx.ui.setStatus(QUOTA_STATUS_KEY, formatQuotaFooter(data));
+        }
+        ctx.ui.notify(formatQuotaDetails(data), "info");
       } catch (error) {
         ctx.ui.notify(
           `Step-5 quota query failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -178,5 +192,22 @@ export default function (pi: ExtensionAPI) {
         );
       }
     },
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    startMonitoring(ctx);
+  });
+
+  pi.on("model_select", async (event, ctx) => {
+    if (event.model.provider === PROVIDER_ID) startMonitoring(ctx);
+    else stopMonitoring();
+  });
+
+  pi.on("agent_settled", async (_event, ctx) => {
+    if (isStep5(ctx)) void refreshQuota(ctx);
+  });
+
+  pi.on("session_shutdown", async () => {
+    stopMonitoring();
   });
 }
